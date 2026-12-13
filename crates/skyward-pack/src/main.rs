@@ -7,7 +7,6 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 mod avb;
-mod described;
 
 use skyward_bootimg::{BootImage, Ramdisk};
 
@@ -68,6 +67,11 @@ enum Cmd {
         /// The monospaced typeface's licence, which goes with it.
         #[arg(long)]
         mono_license: PathBuf,
+        /// A firmware file a driver asks for at probe time, before any
+        /// partition is up, put in the ramdisk at /lib/firmware under its
+        /// own name; given more than once for more than one.
+        #[arg(long)]
+        firmware: Vec<PathBuf>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -84,25 +88,6 @@ enum Cmd {
         /// Where to write the stock recovery image.
         #[arg(long)]
         out: Option<PathBuf>,
-    },
-    /// Take what a device's own partitions say of the programs they carry
-    /// out of its stock build's full update package on its server: the
-    /// init scripts, the service descriptions, the accounts and the build
-    /// properties of each partition that carries such programs, written
-    /// under `out` as the partition and then the path in it. Only the
-    /// parts of the package that hold these files are downloaded, each
-    /// checked against the package's own sum of it.
-    Described {
-        /// The device configuration, devices/<codename>.toml.
-        #[arg(long)]
-        config: PathBuf,
-        /// A partition to take them out of; vendor, odm and system_ext
-        /// when none is named.
-        #[arg(long = "partition")]
-        partitions: Vec<String>,
-        /// The folder to write the files under, which is not there yet.
-        #[arg(long)]
-        out: PathBuf,
     },
 }
 
@@ -125,7 +110,7 @@ fn main() -> Result<()> {
             img.kernel = BootImage::read(&kernel)?.kernel;
             write(&out, &img, &img.to_bytes()?)
         }
-        Cmd::Recovery { stock, binary, system_init, config, font, mono, mono_license, out } => {
+        Cmd::Recovery { stock, binary, system_init, config, font, mono, mono_license, firmware, out } => {
             let size = partition_size(&stock)?;
             let mut img = BootImage::read(&stock)?;
             let mut rd = Ramdisk::decode(&img.ramdisk)?;
@@ -149,6 +134,13 @@ fn main() -> Result<()> {
             rd.add(paths::FONT, 0o644, read(&font)?)?;
             rd.add(paths::MONO, 0o644, read(&mono)?)?;
             rd.add(paths::MONO_LICENSE, 0o644, read(&mono_license)?)?;
+            // Drivers that probe while init loads the modules ask for their
+            // firmware before any partition carrying it is mounted; the
+            // kernel looks in /lib/firmware, which only this ramdisk has.
+            for fw in &firmware {
+                let name = fw.file_name().context("a firmware file has a name")?.to_string_lossy();
+                rd.add(&format!("/lib/firmware/{name}"), 0o644, read(fw)?)?;
+            }
             // A stock ramdisk may run logd without any scheduling profiles,
             // and logd stops as soon as it cannot find the one it asks for.
             if rd.find(paths::TASK_PROFILES).is_none() {
@@ -185,11 +177,6 @@ fn main() -> Result<()> {
                 Some(out) => take_stock_recovery(&stock, &out),
                 None => Ok(()),
             }
-        }
-        Cmd::Described { config, partitions, out } => {
-            let stock = skyward_config::DeviceConfig::load(&config)?.stock.with_context(|| format!("{} names no stock build", config.display()))?;
-            let partitions = if partitions.is_empty() { skyward_programs::phone::PARTITIONS.map(str::to_string).to_vec() } else { partitions };
-            described::take(&stock.package, &partitions, &out)
         }
     }
 }
